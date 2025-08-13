@@ -1,0 +1,12 @@
+requests==2.31.0
+multipledispatch==0.6.0
+PyYAML==6.0
+checkov==3.2.125
+pyfiglet==0.7
+prettytable==3.8.0
+azure-devops==7.1.0b3
+# DEVLAKE
+SQLAlchemy==2.0.32
+PyMySQL==1.1.1
+cryptography==43.0.0
+pyOpenSSL==24.2.1

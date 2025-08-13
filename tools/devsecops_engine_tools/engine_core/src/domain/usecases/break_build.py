@@ -1,0 +1,382 @@
+import datetime
+from dataclasses import dataclass
+from functools import reduce
+
+from devsecops_engine_tools.engine_core.src.domain.model.input_core import InputCore
+from devsecops_engine_tools.engine_core.src.domain.model.finding import (
+    Finding,
+    Category,
+)
+from devsecops_engine_tools.engine_core.src.domain.model.exclusions import (
+    Exclusions
+)
+from devsecops_engine_tools.engine_core.src.domain.model.gateway.devops_platform_gateway import (
+    DevopsPlatformGateway,
+)
+from devsecops_engine_tools.engine_core.src.domain.model.gateway.printer_table_gateway import (
+    PrinterTableGateway,
+)
+from collections import Counter
+
+no_fixed_version_available = ["open", "deferred", "needed", "affected", "will_not_fix", "fix_deferred"]
+EXCLUDED_TOOLS = ["engine_container", "engine_container_ci"]
+CVE = "cve-"
+@dataclass
+class BreakBuild:
+    def __init__(
+        self,
+        devops_platform_gateway: DevopsPlatformGateway,
+        printer_table_gateway: PrinterTableGateway,
+    ):
+        self.devops_platform_gateway = devops_platform_gateway
+        self.printer_table_gateway = printer_table_gateway
+    
+    def __create_exclusion(self, finding):
+            date = datetime.datetime.now().strftime("%d%m%Y")
+            treatment_reason = "No fixed found"
+            if finding.tool.strip().lower() in EXCLUDED_TOOLS and CVE not in finding.id.strip().lower():
+                treatment_reason = "Not found in CVE"
+            return Exclusions(
+                id=finding.id,
+                where=finding.where,
+                cve_id=finding.description,
+                create_date=date,
+                expired_date=date,
+                severity=finding.severity,
+                hu="Automated excluded by Engine.",
+                treatment=treatment_reason
+            )
+
+    def __add_exclusions(self, findings_excluded_list, exclusions):
+        existing_exclusion_ids = {ex.id for ex in exclusions}
+        new_exclusions = filter(lambda f: f.id not in existing_exclusion_ids, findings_excluded_list)
+        
+        exclusions.extend(map(self.__create_exclusion, new_exclusions))
+
+    def process(self, findings_list: "list[Finding]", input_core: InputCore):
+        devops_platform_gateway = self.devops_platform_gateway
+        printer_table_gateway = self.printer_table_gateway
+        threshold = input_core.threshold_defined
+        exclusions = input_core.totalized_exclusions
+        custom_message = input_core.custom_message_break_build
+
+        scan_result = {
+            "findings_excluded": [],
+            "vulnerabilities": {},
+            "compliances": {},
+        }
+
+        if findings_list is None:
+            print(devops_platform_gateway.result_pipeline("failed"))
+            return
+
+        if len(findings_list) != 0:
+            # Esta lista de excluidas no se imprimira para dejar un resultado más limpio
+            findings_excluded_list = list(
+                filter(
+                    lambda item: any(
+                        (exclusion.id == item.id and (exclusion.where in item.where or "all" in exclusion.where) and datetime.datetime.strptime(exclusion.expired_date, "%d%m%Y").date() >= datetime.date.today())
+                        or (
+                            (item.tool.strip().lower() in EXCLUDED_TOOLS)
+                            and (CVE not in item.id.strip().lower())
+                        )
+                        or not item.requirements.strip()
+                        or item.requirements.strip().lower() in no_fixed_version_available
+                        for exclusion in exclusions
+                    ),
+                    findings_list,
+                )
+            )
+            expired_exclusions = list(
+                filter(
+                    lambda exclusion: exclusion.expired_date and datetime.datetime.strptime(exclusion.expired_date, "%d%m%Y").date() < datetime.date.today(),
+                    exclusions,
+                )
+            )
+
+            self.__add_exclusions(findings_excluded_list, exclusions)
+          
+            scan_result["findings_excluded"] = list(
+                map(
+                    lambda item: {
+                        "id": item.id,
+                        "severity": item.severity,
+                        "category": item.category.value,
+                    },
+                    findings_excluded_list,
+                )
+            )
+
+            findings_without_exclusions_list = list(
+                filter(
+                    lambda v: v not in findings_excluded_list,
+                    findings_list,
+                )
+            )
+
+            vulnerabilities_without_exclusions_list = list(
+                filter(
+                    lambda v: v.category == Category.VULNERABILITY,
+                    findings_without_exclusions_list,
+                )
+            )
+
+            compliances_without_exclusions_list = list(
+                filter(
+                    lambda v: v.category == Category.COMPLIANCE,
+                    findings_without_exclusions_list,
+                )
+            )
+            
+            vulnerabilities_critical = reduce(
+                lambda count, vulnerability: count + 1
+                if vulnerability.severity == "critical"
+                else count,
+                vulnerabilities_without_exclusions_list,
+                0,
+            )
+            vulnerabilities_high = reduce(
+                lambda count, vulnerability: count + 1
+                if vulnerability.severity == "high"
+                else count,
+                vulnerabilities_without_exclusions_list,
+                0,
+            )
+            vulnerabilities_medium = reduce(
+                lambda count, vulnerability: count + 1
+                if vulnerability.severity == "medium"
+                else count,
+                vulnerabilities_without_exclusions_list,
+                0,
+            )
+            vulnerabilities_low = reduce(
+                lambda count, vulnerability: count + 1
+                if vulnerability.severity == "low"
+                else count,
+                vulnerabilities_without_exclusions_list,
+                0,
+            )
+            vulnerabilities_unknown = reduce(
+                lambda count, vulnerability: count + 1
+                if vulnerability.severity == "unknown"
+                else count,
+                vulnerabilities_without_exclusions_list,
+                0,
+            )
+
+            compliance_critical = reduce(
+                lambda count, compliance: count + 1
+                if compliance.severity == "critical"
+                else count,
+                compliances_without_exclusions_list,
+                0,
+            )
+            print()
+            if (
+                sum(
+                    [
+                        vulnerabilities_critical,
+                        vulnerabilities_high,
+                        vulnerabilities_medium,
+                        vulnerabilities_low,
+                    ]
+                )
+                == 0
+            ):
+                print(
+                    devops_platform_gateway.message(
+                        "succeeded", "There are no vulnerabilities"
+                    )
+                )
+                print(devops_platform_gateway.result_pipeline("succeeded"))
+            elif (
+                vulnerabilities_critical >= threshold.vulnerability.critical
+                or vulnerabilities_high >= threshold.vulnerability.high
+                or vulnerabilities_medium >= threshold.vulnerability.medium
+                or vulnerabilities_low >= threshold.vulnerability.low
+            ):
+                print("Below are all vulnerabilities detected.")
+                printer_table_gateway.print_table_findings(
+                    vulnerabilities_without_exclusions_list
+                )
+                print(
+                    devops_platform_gateway.message(
+                        "error",
+                        "Security count issues (critical: {0}, high: {1}, medium: {2}, low: {3}) is greater than or equal to failure criteria (critical: {4}, high: {5}, medium: {6}, low:{7}, operator: or)".format(
+                            vulnerabilities_critical,
+                            vulnerabilities_high,
+                            vulnerabilities_medium,
+                            vulnerabilities_low,
+                            threshold.vulnerability.critical,
+                            threshold.vulnerability.high,
+                            threshold.vulnerability.medium,
+                            threshold.vulnerability.low,
+                        ),
+                    )
+                )
+                print(devops_platform_gateway.result_pipeline("failed"))
+
+                scan_result["vulnerabilities"] = {
+                    "threshold": {
+                        "critical": vulnerabilities_critical,
+                        "high": vulnerabilities_high,
+                        "medium": vulnerabilities_medium,
+                        "low": vulnerabilities_low,
+                    },
+                    "status": "failed",
+                    "found": list(
+                        map(
+                            lambda item: {
+                                "id": item.id,
+                                "severity": item.severity,
+                            },
+                            vulnerabilities_without_exclusions_list,
+                        )
+                    ),
+                }
+            else:
+                print("Below are all vulnerabilities detected.")
+                printer_table_gateway.print_table_findings(
+                    vulnerabilities_without_exclusions_list
+                )
+                print(
+                    devops_platform_gateway.message(
+                        "warning",
+                        "Security count issues (critical: {0}, high: {1}, medium: {2}, low: {3}) is not greater than or equal to failure criteria (critical: {4}, high: {5}, medium: {6}, low:{7}, operator: or)".format(
+                            vulnerabilities_critical,
+                            vulnerabilities_high,
+                            vulnerabilities_medium,
+                            vulnerabilities_low,
+                            threshold.vulnerability.critical,
+                            threshold.vulnerability.high,
+                            threshold.vulnerability.medium,
+                            threshold.vulnerability.low,
+                        ),
+                    )
+                )
+                print(devops_platform_gateway.result_pipeline("succeeded"))
+
+                scan_result["vulnerabilities"] = {
+                    "threshold": {
+                        "critical": vulnerabilities_critical,
+                        "high": vulnerabilities_high,
+                        "medium": vulnerabilities_medium,
+                        "low": vulnerabilities_low,
+                    },
+                    "status": "succeeded",
+                    "found": list(
+                        map(
+                            lambda item: {
+                                "id": item.id,
+                                "severity": item.severity,
+                            },
+                            vulnerabilities_without_exclusions_list,
+                        )
+                    ),
+                }
+
+            ids_vulnerabilitites = list(map(lambda x: x.id, vulnerabilities_without_exclusions_list))
+            ids_match = list(filter(lambda x: x in ids_vulnerabilitites, threshold.cve))
+            if len(ids_match) > 0 :
+                print(
+                    devops_platform_gateway.message(
+                        "error",
+                        "Scan Failed due to vulnerability policy violations: CVEs Vulnerabilities: {0}".format(
+                            ",".join(ids_match)
+                        ),
+                    )
+                )
+                print(devops_platform_gateway.result_pipeline("failed"))
+
+            print()
+            if len(compliances_without_exclusions_list) > 0:
+                print("Below are all compliances issues detected.")
+                printer_table_gateway.print_table_findings(compliances_without_exclusions_list)
+                status = "succeeded"
+                if compliance_critical >= threshold.compliance.critical:
+                    print(
+                        devops_platform_gateway.message(
+                            "error",
+                            "Compliance issues count (critical: {0}) is greater than or equal to failure criteria (critical: {1})".format(
+                                compliance_critical, threshold.compliance.critical
+                            ),
+                        )
+                    )
+                    print(devops_platform_gateway.result_pipeline("failed"))
+                    status = "failed"
+                scan_result["compliances"] = {
+                    "threshold": {"critical": compliance_critical},
+                    "status": status,
+                    "found": list(
+                        map(
+                            lambda item: {
+                                "id": item.id,
+                                "severity": item.severity,
+                            },
+                            compliances_without_exclusions_list,
+                        )
+                    ),
+                }
+            else:
+                print(
+                    devops_platform_gateway.message(
+                        "succeeded", "There are no compliances issues"
+                    )
+                )
+                print(devops_platform_gateway.result_pipeline("succeeded"))
+            print()
+            if len(findings_excluded_list) > 0:
+                exclusions_list = list(
+                    map(
+                        lambda item: {
+                            "severity": item.severity,
+                            "id": item.id,
+                            "where": item.where,
+                            "create_date": next((elem.create_date for elem in exclusions if elem.id == item.id), None),
+                            "expired_date": next((elem.expired_date for elem in exclusions if elem.id == item.id), None),
+                            "reason": next((elem.treatment for elem in exclusions if elem.id == item.id), None),
+                        },
+                        findings_excluded_list,
+                    )
+                )
+
+                print(
+                    devops_platform_gateway.message(
+                        "warning",
+                        "Below are all findings that were accepted.")
+                )
+                printer_table_gateway.print_table_exclusions(exclusions_list)
+                for reason, total in Counter(map(lambda x: x['reason'], exclusions_list)).items():
+                    print("{0} findings count: {1}".format(reason, total))
+            if len(expired_exclusions) > 0:
+                print(
+                    devops_platform_gateway.message(
+                        "warning",
+                        "Below are all the exceptions that have expired")
+                )
+                printer_table_gateway.print_table_exclusions(
+                    list(
+                        map(
+                            lambda item: {
+                                "severity": item.severity,
+                                "id": item.id,
+                                "where": item.where,
+                                "create_date": item.create_date,
+                                "expired_date": item.expired_date,
+                                "reason": item.treatment,
+                            },
+                            expired_exclusions,
+                        )
+                    )
+                )
+        else:
+            print(devops_platform_gateway.message("succeeded", "There are no findings"))
+            print(devops_platform_gateway.result_pipeline("succeeded"))
+        print()
+        print(
+            devops_platform_gateway.message(
+                "info",
+                custom_message,
+            )
+        )
+        return scan_result

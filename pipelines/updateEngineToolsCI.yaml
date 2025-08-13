@@ -1,0 +1,159 @@
+trigger:
+  branches:
+    include:
+      - master
+  paths:
+    include:
+      - devsecops-engine-tools/tools/*
+    exclude:
+      - devsecops-engine-tools/tools/setup.py
+      - /devsecops-engine-tools/pipelines/updateEngineToolsCI.yaml
+
+name: $(Build.SourceBranchName).$(date:yyyyMMdd)$(rev:.r)
+
+
+resources:
+  repositories:
+  - repository: scripts
+    type: git
+    ref: 'refs/heads/master'
+    name: NU1098018_ReposUtils_DevOps
+
+pool:
+  name: 'DeployWAS'
+
+variables:
+- group: DevOps Security
+
+steps:
+- checkout: self
+  persistCredentials: true
+- checkout: scripts
+  persistCredentials: true
+
+- script: | 
+    echo "Se agrega tag para engine_tools"
+    echo "##vso[build.addbuildtag]engine_tools"
+  displayName: 'Agregando tags a la compilación'
+
+- script: |
+    env | sort
+    echo "Instalando wheel:"
+    echo "Version de python: "
+    python3 --version
+    echo "Version de pip: "
+    python3 -m pip --version
+    python3 -m pip install wheel
+  displayName: 'Instalando wheel'
+
+- script: |
+    echo "Directorio de trabajo actual:"
+    pwd
+    echo "Listado de archivos y directorios:"
+    ls -la 
+    echo "Listado de archivos y directorios en NU1098030_DevSecOpsEngineTools_DevOps:"
+    cd NU1098030_DevSecOpsEngineTools_DevOps
+    ls -la 
+  displayName: 'Mostrar directorios y archivos'
+
+- script: |
+    echo "Buscando cambios en tools directory..."
+    echo "Directorio de trabajo actual:"
+    pwd
+    echo "Listado de archivos y directorios:"
+    ls -la 
+    echo "Listado de archivos en NU1098018_ReposUtils_DevOps"
+    ls -la NU1098018_ReposUtils_DevOps
+    echo "Mostrando directorio de scripts"
+    ls -la $(Build.SourcesDirectory)/NU1098018_ReposUtils_DevOps/scripts
+    cd NU1098030_DevSecOpsEngineTools_DevOps/devsecops-engine-tools/tools
+
+    echo "Se detectaron cambios en directorio tools."
+
+    echo "Convirtiendo el script a formato Unix"
+    sed -i 's/\r$//' $(Build.SourcesDirectory)/NU1098018_ReposUtils_DevOps/scripts/increment_setup_version.sh
+
+    echo "Se otorgan permisos de ejecución al script de increment_setup_version"
+    chmod +x $(Build.SourcesDirectory)/NU1098018_ReposUtils_DevOps/scripts/increment_setup_version.sh
+
+    echo "Se actualiza versión de setup.py"
+    $(Build.SourcesDirectory)/NU1098018_ReposUtils_DevOps/scripts/increment_setup_version.sh ./setup.py
+    echo "Compilando..."
+    python3 setup.py bdist_wheel
+  displayName: 'Procesando tools'
+
+- script: |
+    echo "Directorio de trabajo actual:"
+    pwd
+    echo "Listado de archivos y directorios:"
+    ls -la 
+    echo "Listado de archivos y directorios en NU1098030_DevSecOpsEngineTools_DevOps/devsecops-engine-tools/tools:"
+    cd NU1098030_DevSecOpsEngineTools_DevOps/devsecops-engine-tools/tools
+    ls -la 
+  condition: succeededOrFailed()
+  displayName: 'Mostrar directorios y archivos'
+
+- script: |
+    echo "Mostrando archivos en working directory..."
+    pwd
+    ls -la
+    echo "Verificando si existe la carpeta 'dist' en tools..."
+    ls -la NU1098030_DevSecOpsEngineTools_DevOps/devsecops-engine-tools/tools
+    echo "##vso[task.setvariable variable=distFolderExists]false"
+    if [ -d "NU1098030_DevSecOpsEngineTools_DevOps/devsecops-engine-tools/tools/dist" ]; then
+      echo "La carpeta 'dist' existe."
+      echo "##vso[task.setvariable variable=distToolFolderExists]true"
+    else
+      echo "La carpeta 'dist' no existe."
+      echo "##vso[task.setvariable variable=distToolFolderExists]false"
+    fi
+  condition: succeededOrFailed()
+  displayName: 'Validar carpeta dist'
+
+- task: CopyFiles@2
+  inputs:
+    sourceFolder: 'NU1098030_DevSecOpsEngineTools_DevOps/devsecops-engine-tools/tools/dist'
+    contents: '*.whl'
+    targetFolder: '$(Build.ArtifactStagingDirectory)/dist'
+  condition: and(succeeded(), eq(variables['distToolFolderExists'], 'true'))
+
+- script: |
+    pwd
+    ls -la
+
+    echo "Realizando commit y push de los cambios en setup.py de tools"
+    cd NU1098030_DevSecOpsEngineTools_DevOps/devsecops-engine-tools/tools
+    echo "Mostrando contenido de tools"
+    pwd
+    ls -la
+
+    git fetch --all
+    git checkout $(echo $(Build.SourceBranch) | sed -e 's/refs\/heads\///g')
+    git pull origin $(echo $(Build.SourceBranch) | sed -e 's/refs\/heads\///g')
+
+    git config --global user.name "$(Build.RequestedFor)"
+    git config --global user.email "$(Build.RequestedForEmail)"
+    git status
+    git add setup.py
+    git commit -m "CI Actualizar versión en setup.py en engine tools"
+    git push origin
+  condition: and(succeeded(), eq(variables['distToolFolderExists'], 'true'))
+  displayName: 'Commit y push de cambios en setup.py de tools'
+  env:
+    SYSTEM_ACCESSTOKEN: $(pat)
+
+- script: |
+    echo "##[info] Agregando etiqueta para actualizar remoteConfig en el ambiente"
+    if [ "$(Build.SourceBranchName)" != "master" ]; then
+      echo "##vso[build.addbuildtag]DESA"
+    else
+      echo "##vso[build.addbuildtag]PROD"
+    fi
+  displayName: 'Agregando etiqueta según la rama para el ambiente'
+
+- task: PublishPipelineArtifact@1
+  displayName: 'Publish Pipeline Artifact'
+  inputs:
+    targetPath: '$(Build.ArtifactStagingDirectory)/dist'
+    artifact: drop
+  condition: and(succeeded(), or(eq(variables['distFolderExists'], 'true'), eq(variables['distToolFolderExists'], 'true')))
